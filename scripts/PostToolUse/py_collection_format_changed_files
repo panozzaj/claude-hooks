@@ -1,0 +1,61 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# Lint Python collection literals in changed files: one entry per line
+# for multiline/4+-entry displays, alphabetized string sets/dict keys.
+# Diff-aware: only literals touching lines changed vs HEAD are checked
+# (whole file when untracked). Escapes: '# fmt-ok: <why>' and
+# '# order-ok: <why>'. Core linter: ../common/py_collection_format.py
+#
+# Usage:
+#   - As Claude Code hook: receives JSON via STDIN
+#   - Direct invocation: py_collection_format_changed_files [-v] [file1 ...]
+#
+# See ../../docs/hook_interface.md for interface specification.
+
+set -e
+HOOK_NAME="py_collection_format"
+FILE_PATTERN='\.py$'
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPTS_DIR/hook_common.bash"
+
+LINTER="$SCRIPTS_DIR/../common/py_collection_format.py"
+if [ ! -f "$LINTER" ]; then
+  hook_status na "linter not found"
+fi
+
+# Find a python interpreter
+if [ -f ".venv/bin/python" ]; then
+  PY=".venv/bin/python"
+elif command -v python3 &> /dev/null; then
+  PY="python3"
+else
+  hook_status na "python not found"
+fi
+
+for file in $CHANGED_FILES; do
+  if [ ! -f "$file" ]; then
+    hook_status na "file not found"
+  fi
+done
+
+if [ "$VERBOSE" = true ]; then
+  echo "Checking collection formatting:"
+  echo "  $CHANGED_FILES"
+  echo ""
+fi
+
+OUTPUT=$(mktemp)
+set +e
+# shellcheck disable=SC2086 # word splitting is intentional: CHANGED_FILES is a list
+$PY "$LINTER" --diff head $CHANGED_FILES > "$OUTPUT" 2>&1
+STATUS=$?
+set -e
+
+if [ $STATUS -eq 0 ]; then
+  rm "$OUTPUT"
+  hook_status pass
+else
+  cat "$OUTPUT" >&2
+  rm "$OUTPUT"
+  hook_status fail
+fi
