@@ -10,11 +10,11 @@ Rules:
      usually structural: coordinates, returns, `in (...)` checks).
      Escape: `# fmt-ok: <why>`.
   C. alphabetize — a set display whose elements are all string
-     literals, or a dict display whose keys are all string literals,
-     with >= 4 entries, must be sorted. Lists/tuples are exempt
-     (element order is behavior).
-     Escape: a `# order-ok: <why>` comment (e.g. precedence tables,
-     category grouping).
+     literals, with >= 4 entries, must be sorted. Dicts are exempt
+     (key order is usually semantic: report layouts, dispatch tables,
+     precedence — in practice nearly every flagged dict needed an
+     escape). Lists/tuples are exempt (element order is behavior).
+     Escape: a `# order-ok: <why>` comment.
 
 Diff-awareness: with --diff head|cached, only literals whose line span
 intersects added/changed lines are checked (whole file for untracked
@@ -48,7 +48,7 @@ def _changed_lines(path: str, mode: str) -> set[int] | None:
     """Added/changed line numbers for `path`, or None for 'all lines'."""
     git_dir = ["git", "-C", "."]
     tracked = subprocess.run(
-        [*git_dir, "ls-files", "--error-unmatch", path],
+        [*git_dir, "ls-files", "--error-unmatch", path],  # fmt-ok: argv
         capture_output=True,
         text=True,
     )
@@ -60,7 +60,9 @@ def _changed_lines(path: str, mode: str) -> set[int] | None:
     else:
         args.append("HEAD")
     diff = subprocess.run(
-        [*git_dir, *args, "--", path], capture_output=True, text=True
+        [*git_dir, *args, "--", path],  # fmt-ok: argv
+        capture_output=True,
+        text=True,
     )
     if diff.returncode != 0:
         return None
@@ -92,18 +94,12 @@ def _has_escape(src_lines: list[str], node: ast.AST, tag: str) -> bool:
 
 
 def _string_values(node: ast.AST) -> list[str] | None:
-    """The sortable strings of a set (elements) or dict (keys), else None."""
-    if isinstance(node, ast.Set):
-        items = node.elts
-    elif isinstance(node, ast.Dict):
-        if any(k is None for k in node.keys):  # dict has a **spread entry
-            return None
-        items = node.keys
-    else:
+    """The sortable strings of a set display's elements, else None."""
+    if not isinstance(node, ast.Set):
         return None
-    if not all(isinstance(i, ast.Constant) and isinstance(i.value, str) for i in items):
+    if not all(isinstance(i, ast.Constant) and isinstance(i.value, str) for i in node.elts):
         return None
-    return [i.value for i in items]
+    return [i.value for i in node.elts]
 
 
 def lint_source(source: str, path: str, changed: set[int] | None) -> list[str]:
@@ -156,9 +152,8 @@ def lint_source(source: str, path: str, changed: set[int] | None) -> list[str]:
             bad = next(
                 (a, b) for a, b in zip(values, values[1:]) if a > b
             )
-            what = "keys" if kind == "dict" else "entries"
             violations.append(
-                f"{path}:{node.lineno}: {kind} literal: {what} not "
+                f"{path}:{node.lineno}: {kind} literal: entries not "
                 f"alphabetized ({bad[0]!r} before {bad[1]!r}; "
                 f"'# order-ok: <why>' if order is deliberate)"
             )
