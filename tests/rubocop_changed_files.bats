@@ -310,3 +310,22 @@ EOF
 
   rm -f /tmp/rubocop_server_args.txt
 }
+
+@test "runs rubocop from the edited file's project, not the current directory" {
+  # e.g. a git worktree whose Gemfile.lock and config differ from the checkout
+  # the session was started in
+  mkdir -p "$TEST_REPO/worktree/bin" "$TEST_REPO/worktree/app"
+  touch "$TEST_REPO/worktree/Gemfile"
+  cat > "$TEST_REPO/worktree/bin/rubocop" << 'EOF_MOCK'
+#!/bin/bash
+echo "ran in $(pwd) corrected"
+EOF_MOCK
+  chmod +x "$TEST_REPO/worktree/bin/rubocop"
+  touch "$TEST_REPO/worktree/app/foo.rb"
+  create_rubocop_mock 1
+
+  run "$SCRIPT_PATH" "$TEST_REPO/worktree/app/foo.rb"
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ran in $(cd "$TEST_REPO/worktree" && pwd -P) corrected"* ]]
+}

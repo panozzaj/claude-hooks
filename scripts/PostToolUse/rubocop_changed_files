@@ -13,6 +13,22 @@ FILE_PATTERN='\.rb$'
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPTS_DIR/hook_common.bash"
 
+# Run from the edited file's project (nearest Gemfile), not the session's cwd,
+# so a git worktree uses its own bundle, config, and bin/rubocop.
+ABS_FILES=""
+for f in $CHANGED_FILES; do
+  ABS_FILES="$ABS_FILES $(cd "$(dirname "$f")" && pwd -P)/$(basename "$f")"
+done
+CHANGED_FILES="${ABS_FILES# }"
+project_dir=$(dirname "${CHANGED_FILES%% *}")
+while [ "$project_dir" != "/" ]; do
+  if [ -f "$project_dir/Gemfile" ] || [ -f "$project_dir/gems.rb" ]; then
+    cd "$project_dir"
+    break
+  fi
+  project_dir=$(dirname "$project_dir")
+done
+
 # Determine RuboCop command - prefer --server mode (~0.25s warm) over cold rubocop (~1.0s)
 # --server is built into RuboCop 1.31+ and keeps a warm background process
 # To disable: set NO_RUBOCOP_SERVER=1 or touch ./tmp/no-rubocop-server
