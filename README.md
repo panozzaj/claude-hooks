@@ -22,6 +22,7 @@ I had the following design principles:
 PreToolUse hook scripts run before tool execution. Located in `scripts/PreToolUse/`:
 
 - **jj_snapshot** - Snapshots jj working copy before Bash/Edit/Write operations for recovery
+- **require_self_review** - Denies `gh pr create` until `scripts/common/record_self_review` has recorded an independent review of the branch; review-fix commits after it stay covered, and `SKIP_SELF_REVIEW=1` in the command skips it
 
 ### PostToolUse
 

@@ -1,0 +1,74 @@
+#!/bin/bash
+# Block `gh pr create` until an independent self-review of the branch is
+# recorded, so a PR doesn't go up with nobody but its author having read it.
+#
+# Usage: Claude Code PreToolUse hook, matcher Bash.
+#
+# A receipt from scripts/common/record_self_review counts when its reviewed
+# commit is the branch head or an earlier commit on the branch: fixes made after
+# the review don't need another one. To skip for a trivial PR, put
+# SKIP_SELF_REVIEW=1 in the command, which leaves the skip in the transcript.
+
+if [ -t 0 ]; then
+  exit 0
+fi
+INPUT=$(cat)
+
+[ "$(jq -r '.tool_name // empty' <<<"$INPUT")" = "Bash" ] || exit 0
+CMD=$(jq -r '.tool_input.command // empty' <<<"$INPUT")
+# Only where a command starts (line start, or after && ; | or a subshell's
+# opening paren, with optional VAR=value prefixes), so quoted text, echo
+# arguments and test fixtures that mention it don't count.
+COMMAND_START='(^|[;&|(])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*'
+grep -Eq "${COMMAND_START}gh[[:space:]]+pr[[:space:]]+create" <<<"$CMD" || exit 0
+[[ "$CMD" =~ SKIP_SELF_REVIEW=1 ]] && exit 0
+
+deny() {
+  jq -n --arg reason "$1" '{
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: $reason
+    }
+  }'
+  exit 0
+}
+
+# Directory: a leading `cd <dir> &&`, else the session's cwd.
+DIR=$(jq -r '.cwd // empty' <<<"$INPUT")
+if [[ "$CMD" =~ ^[[:space:]]*cd[[:space:]]+([^&;|]+)[[:space:]]*\&\& ]]; then
+  CD_TARGET="${BASH_REMATCH[1]}"
+  CD_TARGET="${CD_TARGET%"${CD_TARGET##*[![:space:]]}"}"
+  CD_TARGET="${CD_TARGET/#\~/$HOME}"
+  CD_TARGET="${CD_TARGET%\"}"; CD_TARGET="${CD_TARGET#\"}"
+  [[ "$CD_TARGET" = /* ]] || CD_TARGET="$DIR/$CD_TARGET"
+  DIR="$CD_TARGET"
+fi
+[ -n "$DIR" ] && [ -d "$DIR" ] || exit 0
+git -C "$DIR" rev-parse --git-dir >/dev/null 2>&1 || exit 0
+
+BRANCH=""
+if [[ "$CMD" =~ --head[=[:space:]]+[\"\']?([^\"\'[:space:]]+) ]]; then
+  BRANCH="${BASH_REMATCH[1]}"
+  BRANCH="${BRANCH##*:}" # owner:branch form
+fi
+[ -n "$BRANCH" ] || BRANCH=$(git -C "$DIR" branch --show-current)
+[ -n "$BRANCH" ] || exit 0
+
+COMMON_DIR=$(git -C "$DIR" rev-parse --path-format=absolute --git-common-dir)
+REPO=$(basename "$(dirname "$COMMON_DIR")")
+RECEIPT="${SELF_REVIEW_DIR:-$HOME/.claude/self-reviews}/$REPO/${BRANCH//\//__}.json"
+HOW="Run an independent review first: a subagent with model fable invoking the code-review skill at high on '$BRANCH' (findings reported back, not posted). Fix what's real, then record it from the repo: ~/Documents/dev/claude-hooks/scripts/common/record_self_review $BRANCH --level high --model fable --findings <n>. For a trivial PR, add SKIP_SELF_REVIEW=1 to the command."
+
+if [ ! -f "$RECEIPT" ]; then
+  deny "No self-review recorded for $REPO branch $BRANCH. $HOW"
+fi
+
+REVIEWED=$(jq -r '.reviewed_sha // empty' "$RECEIPT")
+HEAD_SHA=$(git -C "$DIR" rev-parse --verify -q "refs/heads/$BRANCH^{commit}" ||
+  git -C "$DIR" rev-parse --verify -q "refs/remotes/origin/$BRANCH^{commit}")
+if [ -z "$REVIEWED" ] || [ -z "$HEAD_SHA" ] ||
+  ! git -C "$DIR" merge-base --is-ancestor "$REVIEWED" "$HEAD_SHA" 2>/dev/null; then
+  deny "The self-review recorded for $REPO branch $BRANCH (commit ${REVIEWED:0:9}) isn't part of the branch's current history, probably after a rebase or reset. $HOW"
+fi
+exit 0
