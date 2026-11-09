@@ -13,6 +13,18 @@ FILE_PATTERN='\.(ts|tsx)$'
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPTS_DIR/hook_common.bash"
 
+# Run from the edited file's project (nearest tsconfig.json), not the session's
+# cwd, so a git worktree is checked against its own node_modules.
+first_file="${CHANGED_FILES%% *}"
+project_dir=$(cd "$(dirname "$first_file")" && pwd -P)
+while [ "$project_dir" != "/" ]; do
+  if [ -f "$project_dir/tsconfig.json" ]; then
+    cd "$project_dir"
+    break
+  fi
+  project_dir=$(dirname "$project_dir")
+done
+
 # Source nvm if available (needed for hooks which run in fresh shell)
 # Deferred until after extension check to avoid ~100ms cost on non-TS files
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
