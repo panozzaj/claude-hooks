@@ -99,6 +99,14 @@ while IFS= read -r file; do
     svg|png|jpg|gif|ico) continue ;;
   esac
 
+  # --- Generated file detection ---
+  # Skip files explicitly marked with the @generated convention (e.g. build-
+  # stamped metadata). A build that rewrites such a file transiently would
+  # otherwise trip this hook even though there is nothing to test.
+  if [ -f "$file" ] && head -n 20 "$file" 2>/dev/null | grep -q '@generated'; then
+    continue
+  fi
+
   # --- Source file detection ---
   case "$ext" in
     rb|py|js|ts|tsx|jsx|go|rs|java|kt|swift|c|cpp|h|scala|ex|php)
