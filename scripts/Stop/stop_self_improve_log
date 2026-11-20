@@ -1,0 +1,159 @@
+#!/bin/bash
+# Stop hook: Logs session struggle signals to a persistent file for later analysis.
+#
+# Logging-only — does NOT block Claude. Appends a JSON summary of detected
+# struggle signals to ~/.claude/self-improve-signals.jsonl after each session.
+#
+# Signals detected:
+#   - Tool errors (is_error: true, excluding user rejections)
+#   - Near-miss repeated Bash commands (same prefix, 3+ variants)
+#   - Manual lint/format/test commands run via Bash
+#   - File churn (same file edited 4+ times, excluding .md)
+#   - Retry language ("let me try a different approach", etc.)
+#
+# Receives JSON on stdin: {session_id, transcript_path, cwd, ...}
+# Always exits 0 (never blocks).
+#
+# Requires: jq
+
+set -e
+
+LOG_FILE="${SELF_IMPROVE_LOG:-$HOME/.claude/self-improve-signals.jsonl}"
+MIN_MESSAGES=8
+
+# Read JSON from stdin
+if [ -t 0 ]; then
+  exit 0
+fi
+INPUT=$(cat)
+
+# Skip if stop_hook_active (re-entrancy)
+STOP_HOOK_ACTIVE=$(echo "$INPUT" | jq -r '.stop_hook_active // false')
+if [ "$STOP_HOOK_ACTIVE" = "true" ]; then
+  exit 0
+fi
+
+# Extract transcript path
+TRANSCRIPT_PATH=$(echo "$INPUT" | jq -r '.transcript_path // empty')
+if [ -z "$TRANSCRIPT_PATH" ] || [ ! -f "$TRANSCRIPT_PATH" ]; then
+  exit 0
+fi
+
+# Extract metadata
+SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // empty')
+CWD=$(echo "$INPUT" | jq -r '.cwd // empty')
+
+# Skip large transcripts (>5MB) to avoid slow jq slurp
+TRANSCRIPT_SIZE=$(stat -f%z "$TRANSCRIPT_PATH" 2>/dev/null || stat -c%s "$TRANSCRIPT_PATH" 2>/dev/null || echo 0)
+if [ "$TRANSCRIPT_SIZE" -gt 5242880 ]; then
+  exit 0
+fi
+
+# Count assistant messages — skip short sessions
+TOTAL_MESSAGES=$(jq -s '[.[] | select(.type == "assistant")] | length' "$TRANSCRIPT_PATH" 2>/dev/null || echo 0)
+if [ "$TOTAL_MESSAGES" -lt "$MIN_MESSAGES" ]; then
+  exit 0
+fi
+
+# ── Extract all signals in one jq pass ──
+
+SIGNALS=$(jq -s '
+  [.[] | select(.type == "user") | .message.content[]? |
+   select(.type == "tool_result" and .is_error == true) |
+   .content | tostring |
+   select(test("user doesn.t want to proceed") | not) |
+   .[0:200]] as $errors |
+
+  [.[] | select(.type == "assistant") | .message.content[]? |
+   select(.type == "tool_use" and .name == "Bash") |
+   .input.command // empty] as $bash_cmds |
+
+  ([$bash_cmds[] |
+   select(test("^(cd |ls |cat |echo |git (log|show|diff|status)|ps |grep |head |tail |wc )") | not)
+  ] | group_by(.[0:40]) |
+  [.[] | select(length >= 3) |
+   {prefix: .[0][0:80], count: length, variants: ([.[] | .[0:120]] | unique[:3])}
+  ]) as $repeated_cmds |
+
+  ([$bash_cmds[] | select(
+    test("rubocop|eslint|prettier|ruff|black|flake8|mypy|pylint|stylelint|shellcheck|gofmt|clippy"; "i") or
+    test("rspec|pytest|jest|mocha|vitest|cargo test|go test|bats|minitest"; "i") or
+    test("bundle exec (rubocop|rspec|rails test)"; "i") or
+    test("npx (eslint|prettier|tsc)"; "i") or
+    test("python3? -m (unittest|pytest)"; "i") or
+    test("\\./gradlew (test|assemble|build)"; "i")
+  )] | unique) as $lint_test_cmds |
+
+  ([.[] | select(.type == "assistant") | .message.content[]? |
+   select(.type == "tool_use" and (.name == "Write" or .name == "Edit")) |
+   .input.file_path // empty |
+   select(test("\\.md$") | not)] |
+  group_by(.) |
+  [.[] | select(length >= 4) |
+   {file: .[0], count: length}]) as $churned_files |
+
+  [.[] | select(.type == "assistant") | .message.content[]? |
+   select(.type == "text") | .text |
+   select(
+     test("let me try (a )?different"; "i") or
+     test("that (didn.t|did not) work"; "i") or
+     test("previous approach (didn.t|failed)"; "i") or
+     test("going to take a different"; "i")
+   ) | .[0:120]] as $retries |
+
+  {
+    error_count: ($errors | length),
+    errors: ($errors[:5]),
+    repeated_commands: $repeated_cmds,
+    lint_test_commands: $lint_test_cmds,
+    churned_files: $churned_files,
+    retry_count: ($retries | length),
+    retries: ($retries[:3]),
+    total_bash_commands: ($bash_cmds | length),
+    total_messages: ([.[] | select(.type == "assistant")] | length)
+  }
+' "$TRANSCRIPT_PATH" 2>/dev/null || echo "{}")
+
+if [ -z "$SIGNALS" ] || [ "$SIGNALS" = "{}" ]; then
+  exit 0
+fi
+
+# Check if any signals are worth logging
+HAS_SIGNALS=$(echo "$SIGNALS" | jq '
+  .error_count > 2 or
+  (.repeated_commands | length) > 0 or
+  (.lint_test_commands | length) > 0 or
+  (.churned_files | length) > 0 or
+  .retry_count > 1
+')
+
+if [ "$HAS_SIGNALS" != "true" ]; then
+  exit 0
+fi
+
+# ── Append to log ──
+
+# Derive project name from cwd
+PROJECT=""
+if [ -n "$CWD" ]; then
+  PROJECT=$(basename "$CWD")
+fi
+
+TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+# Build log entry
+LOG_ENTRY=$(jq -cn \
+  --arg ts "$TIMESTAMP" \
+  --arg session "$SESSION_ID" \
+  --arg project "$PROJECT" \
+  --arg cwd "$CWD" \
+  --argjson signals "$SIGNALS" \
+  '{timestamp: $ts, session_id: $session, project: $project, cwd: $cwd, signals: $signals}')
+
+# Ensure log directory exists
+mkdir -p "$(dirname "$LOG_FILE")"
+
+# Append (atomic-ish via >>)
+echo "$LOG_ENTRY" >> "$LOG_FILE"
+
+exit 0
