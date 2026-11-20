@@ -1,0 +1,71 @@
+#!/bin/bash
+# Pause before publishing prose (PR descriptions/comments, GitHub issues, Linear
+# tickets/comments/documents, new Markdown docs) so Claude runs the declauding
+# skill on the draft first.
+#
+# Usage: Claude Code PreToolUse hook, matcher
+#   Bash|Write|Edit|mcp__linear-server__save_issue|mcp__linear-server__save_comment|mcp__linear-server__save_document
+#
+# The first matching call in a session is denied with instructions. Once denied,
+# matching calls pass for DECLAUDE_GATE_COOLDOWN seconds (default 900), so the
+# revised call goes through and a burst of related edits isn't blocked repeatedly.
+
+if [ -t 0 ]; then
+  exit 0
+fi
+INPUT=$(cat)
+
+TOOL_NAME=$(jq -r '.tool_name // empty' <<<"$INPUT")
+SESSION_ID=$(jq -r '.session_id // empty' <<<"$INPUT")
+
+is_prose_publish() {
+  case "$TOOL_NAME" in
+    Bash)
+      local cmd
+      cmd=$(jq -r '.tool_input.command // empty' <<<"$INPUT")
+      # PR/issue bodies and comments; gh api writes that carry a body field
+      [[ "$cmd" =~ gh[[:space:]]+(pr|issue)[[:space:]]+(create|edit|comment|review) ]] && return 0
+      [[ "$cmd" =~ gh[[:space:]]+api ]] && [[ "$cmd" =~ (-f|-F|--field|--raw-field)[[:space:]]+[\'\"]?body= ]] && return 0
+      return 1
+      ;;
+    mcp__linear-server__save_issue | mcp__linear-server__save_document)
+      # Only when prose is being written, not a state/label/assignee change
+      jq -e '(.tool_input.description // .tool_input.content // "") | length > 0' <<<"$INPUT" >/dev/null && return 0
+      return 1
+      ;;
+    mcp__linear-server__save_comment)
+      return 0
+      ;;
+    Write | Edit)
+      local path text
+      path=$(jq -r '.tool_input.file_path // empty' <<<"$INPUT")
+      [[ "$path" == *.md ]] || return 1
+      # Claude's own config, memory, skills and plans aren't for human readers
+      [[ "$path" == "$HOME/.claude/"* || "$path" == */.claude/* || "$path" == */.agents/* || "$path" == */memory/* ]] && return 1
+      text=$(jq -r '.tool_input.content // .tool_input.new_string // empty' <<<"$INPUT")
+      # Small Markdown edits (typo fixes, a line or two) aren't worth a pause
+      [[ "$TOOL_NAME" == "Edit" && ${#text} -lt 600 ]] && return 1
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+is_prose_publish || exit 0
+
+COOLDOWN="$(dirname "$0")/../common/cooldown"
+if ! "$COOLDOWN" check "$SESSION_ID" declaude_gate "${DECLAUDE_GATE_COOLDOWN:-900}"; then
+  exit 0
+fi
+"$COOLDOWN" record "$SESSION_ID" declaude_gate
+
+REASON="Before publishing this prose, load the declauding skill (Skill tool, skill: declauding) and run its pass on the draft text: the PR/issue body or comment, Linear description/comment, or Markdown doc. Then retry with the revised text. If you already ran declauding on exactly this text, retry the same call. Follow-up publishes pass for the next ${DECLAUDE_GATE_COOLDOWN:-900}s."
+
+jq -n --arg reason "$REASON" '{
+  hookSpecificOutput: {
+    hookEventName: "PreToolUse",
+    permissionDecision: "deny",
+    permissionDecisionReason: $reason
+  }
+}'
+exit 0
