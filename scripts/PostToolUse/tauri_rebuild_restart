@@ -1,0 +1,107 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# Rebuild and restart a Tauri app when Rust/JS/CSS/HTML files change.
+# Usage:
+#   - As Claude Code hook: receives JSON via STDIN
+#   - Direct invocation: tauri_rebuild_restart [-v|--verbose] [file1 file2 ...]
+
+set -e
+HOOK_NAME="tauri rebuild"
+FILE_PATTERN='\.(rs|js|css|html)$'
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPTS_DIR/hook_common.bash"
+
+# Find the project root (directory containing src-tauri/)
+find_tauri_root() {
+  local dir="$1"
+  while [ "$dir" != "/" ]; do
+    if [ -d "$dir/src-tauri" ]; then
+      echo "$dir"
+      return 0
+    fi
+    dir=$(dirname "$dir")
+  done
+  return 1
+}
+
+FIRST_FILE=$(echo "$CHANGED_FILES" | awk '{print $1}')
+if [ -f "$FIRST_FILE" ]; then
+  FILE_DIR=$(dirname "$FIRST_FILE")
+else
+  FILE_DIR="."
+fi
+
+PROJECT_ROOT=$(find_tauri_root "$(cd "$FILE_DIR" && pwd)" || true)
+
+if [ -z "$PROJECT_ROOT" ]; then
+  hook_status na "no src-tauri/ found"
+fi
+
+mkdir -p "$PROJECT_ROOT/tmp"
+
+if [ "$VERBOSE" = true ]; then
+  echo "Changed files: $CHANGED_FILES"
+  echo "Building in $PROJECT_ROOT/src-tauri..."
+fi
+
+BUILD_OUTPUT=$(mktemp)
+
+# Build release .app bundle (--bundles app skips DMG)
+set +e
+(cd "$PROJECT_ROOT" && npx tauri build --bundles app 2>&1) >> "$BUILD_OUTPUT"
+BUILD_STATUS=$?
+set -e
+
+if [ $BUILD_STATUS -ne 0 ]; then
+  tail -20 "$BUILD_OUTPUT" >&2
+  rm "$BUILD_OUTPUT"
+  hook_status fail
+fi
+
+rm "$BUILD_OUTPUT"
+
+# A project-local restart script owns the kill/launch/verify details when
+# present (it can enforce single-instance invariants the generic path can't)
+if [ -x "$PROJECT_ROOT/scripts/restart.sh" ]; then
+  if ! "$PROJECT_ROOT/scripts/restart.sh" --no-build > "$PROJECT_ROOT/tmp/restart.log" 2>&1; then
+    tail -20 "$PROJECT_ROOT/tmp/restart.log" >&2
+    hook_status fail
+  fi
+  hook_status pass
+fi
+
+# Generic fallback: derive the app bundle and binary name from the build output
+APP_BUNDLE=$(find "$PROJECT_ROOT/src-tauri/target/release/bundle/macos" -maxdepth 1 -name '*.app' 2>/dev/null | head -1)
+BIN_PATH=$(find "$APP_BUNDLE/Contents/MacOS" -maxdepth 1 -type f 2>/dev/null | head -1)
+BIN_NAME=$(basename "$BIN_PATH")
+if [ -z "$BIN_NAME" ]; then
+  hook_status fail
+fi
+
+# Kill any running instance and WAIT for it to actually exit. A fixed short
+# sleep races single-instance plugins: the fresh launch sees the dying old
+# process, exits "already running", and the stale binary keeps running.
+# Exact match (-x): -f matches command lines like `tail -f tmp/djini.log`.
+pkill -x "$BIN_NAME" 2>/dev/null || true
+for _ in $(seq 1 40); do
+  pgrep -x "$BIN_NAME" >/dev/null || break
+  sleep 0.25
+done
+if pgrep -x "$BIN_NAME" >/dev/null; then
+  pkill -9 -x "$BIN_NAME" 2>/dev/null || true
+  sleep 0.5
+fi
+
+nohup "$BIN_PATH" > "$PROJECT_ROOT/tmp/${BIN_NAME}.log" 2>&1 &
+disown
+
+# Verify exactly one instance survived (a second one exits via single-instance)
+sleep 1
+COUNT=$(pgrep -x "$BIN_NAME" | wc -l | tr -d ' ')
+if [ "$COUNT" != "1" ]; then
+  echo "expected 1 running $BIN_NAME instance, found $COUNT" >&2
+  tail -10 "$PROJECT_ROOT/tmp/${BIN_NAME}.log" >&2
+  hook_status fail
+fi
+
+hook_status pass
