@@ -42,6 +42,19 @@ get_project_name() {
 
 PROJECT=$(get_project_name "$CWD")
 
+get_branch_suffix() {
+  local cwd="$1"
+  local branch
+  branch=$(git -C "$cwd" rev-parse --abbrev-ref HEAD 2>/dev/null) || return
+  case "$branch" in
+    main|master) return ;;
+  esac
+  branch="${branch#panozzaj/}"
+  echo " $branch"
+}
+
+BRANCH_SUFFIX=$(get_branch_suffix "$CWD")
+
 # Background the wait+say so the hook returns immediately.
 # Each subshell waits for the prior say to finish, forming a queue.
 (
@@ -58,7 +71,7 @@ PROJECT=$(get_project_name "$CWD")
   done
 
   if [ -n "$PROJECT" ]; then
-    timeout 10 say "$MESSAGE $PROJECT"
+    timeout 10 say "$MESSAGE $PROJECT$BRANCH_SUFFIX"
   else
     timeout 10 say "$MESSAGE"
   fi
