@@ -1,0 +1,126 @@
+#!/bin/bash
+# Block destructive/side-effectful fly CLI commands, allow read-only ones
+#
+# Usage: As Claude Code PreToolUse hook for Bash tool
+#
+# Receives JSON via STDIN with:
+#   tool_name: "Bash"
+#   tool_input: {"command": "..."}
+#
+# Strategy: allowlist at two levels:
+#   1. Top-level read-only commands (e.g. fly status, fly logs)
+#   2. Read-only subcommands under parent commands (e.g. fly apps list)
+
+# Read JSON from stdin
+if [ -t 0 ]; then
+  exit 0
+fi
+INPUT=$(cat)
+
+# Only applies to Bash tool
+TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null)
+if [[ "$TOOL_NAME" != "Bash" ]]; then
+  exit 0
+fi
+
+# Extract the command
+COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null)
+if [[ -z "$COMMAND" ]]; then
+  exit 0
+fi
+
+# Check if fly/flyctl appears in command position (start of line or after shell operators)
+if ! [[ "$COMMAND" =~ (^|[;&|]+[[:space:]]*)(fly|flyctl)($|[[:space:]]) ]]; then
+  exit 0
+fi
+
+# Extract first two args after fly/flyctl
+FLY_ARGS=$(echo "$COMMAND" | grep -oE '(fly|flyctl)[[:space:]]+[^ ]+([[:space:]]+[^ ]+)?' | head -1)
+SUBCMD=$(echo "$FLY_ARGS" | awk '{print $2}')
+SUBSUB=$(echo "$FLY_ARGS" | awk '{print $3}')
+
+# No subcommand (bare "fly") is OK — just prints help
+if [[ -z "$SUBCMD" ]]; then
+  exit 0
+fi
+
+# Top-level read-only commands — always safe
+SAFE_TOP=(
+  checks
+  dashboard
+  dig
+  docs
+  doctor
+  help
+  incidents
+  jobs
+  logs
+  ping
+  platform
+  releases
+  services
+  settings
+  status
+  version
+  --help
+  -h
+  --version
+  -v
+)
+
+for safe in "${SAFE_TOP[@]}"; do
+  if [[ "$SUBCMD" == "$safe" ]]; then
+    exit 0
+  fi
+done
+
+# Parent commands with safe read-only subcommands
+# Format: "parent:sub1,sub2,sub3"
+SAFE_SUBS=(
+  "apps:list,errors,open,releases"
+  "machine:list,status"
+  "volumes:list,show,snapshots"
+  "certs:list,check,setup"
+  "ips:list,private"
+  "scale:show"
+  "config:env,show,validate"
+  "image:show"
+  "postgres:list,config,events,users"
+  "tokens:list,debug"
+  "orgs:list,show"
+  "auth:whoami"
+  "extensions:list"
+  "wireguard:list"
+  "consul:list"
+  "redis:list,status"
+  "mysql:list,status"
+  "mpg:list,status"
+  "storage:list"
+  "synthetics:list"
+  "agent:list"
+)
+
+for entry in "${SAFE_SUBS[@]}"; do
+  parent="${entry%%:*}"
+  subs="${entry#*:}"
+  if [[ "$SUBCMD" == "$parent" ]]; then
+    # If --help/-h on the parent, allow
+    if [[ "$SUBSUB" == "--help" || "$SUBSUB" == "-h" ]]; then
+      exit 0
+    fi
+    IFS=',' read -ra allowed <<< "$subs"
+    for s in "${allowed[@]}"; do
+      if [[ "$SUBSUB" == "$s" ]]; then
+        exit 0
+      fi
+    done
+    echo "ERROR: Blocked fly command: fly $SUBCMD $SUBSUB" >&2
+    echo "Allowed subcommands for 'fly $SUBCMD': ${subs//,/, }, --help" >&2
+    exit 2
+  fi
+done
+
+echo "ERROR: Blocked fly command: fly $SUBCMD" >&2
+echo "Allowed top-level commands: ${SAFE_TOP[*]}" >&2
+echo "Commands with safe subcommands: $(printf '%s\n' "${SAFE_SUBS[@]}" | sed 's/:.*//' | tr '\n' ' ')" >&2
+exit 2

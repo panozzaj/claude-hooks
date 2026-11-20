@@ -64,6 +64,8 @@ claude-hooks/                           # This repository (local dev)
 │   └── output_examples.md              # Visual output examples
 ├── scripts/                            # Hook scripts
 │   ├── PreToolUse/                     # PreToolUse hook scripts
+│   │   ├── block_fly                  # Block destructive fly/flyctl commands
+│   │   ├── block_heroku               # Block direct heroku CLI, suggest safe-heroku
 │   │   └── jj_snapshot                # Snapshot jj working copy before changes
 │   ├── PostToolUse/                    # PostToolUse hook scripts
 │   │   ├── hook_common.bash           # Shared boilerplate (sourced by all hooks)
