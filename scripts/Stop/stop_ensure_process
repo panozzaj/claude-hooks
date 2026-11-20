@@ -1,0 +1,32 @@
+#!/bin/bash
+# Stop hook: Ensures a background process is running when the session ends.
+#
+# Usage in settings:
+#   "command": "/path/to/scripts/Stop/stop_ensure_process 'pgrep_pattern' 'start_command' 'working_dir'"
+#
+# If no process matches the pgrep pattern, runs the start command from working_dir.
+# Always exits 0 (never blocks the session from ending).
+
+if [ -t 0 ]; then
+  exit 0
+fi
+cat > /dev/null  # consume stdin
+
+PATTERN="$1"
+START_CMD="$2"
+WORK_DIR="$3"
+
+if [ -z "$PATTERN" ] || [ -z "$START_CMD" ]; then
+  exit 0
+fi
+
+if pgrep -f "$PATTERN" >/dev/null 2>&1; then
+  exit 0
+fi
+
+if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+  cd "$WORK_DIR" || exit 0
+fi
+
+nohup bash -c "$START_CMD" > /dev/null 2>&1 &
+exit 0

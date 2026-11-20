@@ -1,0 +1,19 @@
+#!/bin/bash
+# Stop hook: Kills background processes when the session ends.
+#
+# Usage in settings:
+#   "command": "/path/to/scripts/Stop/stop_kill_processes 'pattern1' 'pattern2' ..."
+#
+# Each argument is a pgrep -f pattern. Matching processes are killed with SIGTERM.
+# Always exits 0 (never blocks the session from ending).
+
+if [ -t 0 ]; then
+  exit 0
+fi
+cat > /dev/null  # consume stdin
+
+for pattern in "$@"; do
+  pkill -f "$pattern" 2>/dev/null || true
+done
+
+exit 0

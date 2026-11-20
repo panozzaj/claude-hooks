@@ -1,0 +1,33 @@
+#!/bin/bash
+# Stop hook: Blocks session stop if a required process is not running.
+#
+# Usage in settings:
+#   "command": "/path/to/scripts/Stop/stop_check_process 'pgrep_pattern' 'reason message'"
+#
+# If no process matches the pgrep pattern, blocks with the reason message.
+# If the process is running, exits 0 (allows stop).
+
+if [ -t 0 ]; then
+  exit 0
+fi
+
+INPUT=$(cat)
+
+STOP_HOOK_ACTIVE=$(echo "$INPUT" | jq -r '.stop_hook_active // false')
+if [ "$STOP_HOOK_ACTIVE" = "true" ]; then
+  exit 0
+fi
+
+PATTERN="$1"
+REASON="$2"
+
+if [ -z "$PATTERN" ]; then
+  exit 0
+fi
+
+if pgrep -f "$PATTERN" >/dev/null 2>&1; then
+  exit 0
+fi
+
+jq -n --arg reason "[stop_check_process] $REASON" '{"decision": "block", "reason": $reason}'
+exit 0
