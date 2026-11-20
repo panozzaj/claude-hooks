@@ -1,0 +1,53 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# Script to run py_compile on changed Python files to catch syntax errors
+# Usage:
+#   - As Claude Code hook: receives JSON via STDIN
+#   - Direct invocation: py_compile_check [-v|--verbose] [file1 file2 ...]
+#
+# See ../../docs/hook_interface.md for interface specification and exit code behavior
+
+set -e
+HOOK_NAME="py_compile"
+FILE_PATTERN='\.py$'
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPTS_DIR/hook_common.bash"
+
+for file in $CHANGED_FILES; do
+  if [ ! -f "$file" ]; then
+    hook_status na "file not found"
+  fi
+done
+
+# Find a python interpreter
+if [ -f ".venv/bin/python" ]; then
+  PY=".venv/bin/python"
+elif command -v python3 &> /dev/null; then
+  PY="python3"
+elif command -v python &> /dev/null; then
+  PY="python"
+else
+  hook_status na "python not found"
+fi
+
+if [ "$VERBOSE" = true ]; then
+  echo "Checking Python syntax:"
+  echo "  $CHANGED_FILES"
+  echo ""
+fi
+
+OUTPUT=$(mktemp)
+set +e
+# shellcheck disable=SC2086 # word splitting is intentional: CHANGED_FILES is a list
+$PY -m py_compile $CHANGED_FILES > "$OUTPUT" 2>&1
+STATUS=$?
+set -e
+
+if [ $STATUS -eq 0 ]; then
+  rm "$OUTPUT"
+  hook_status pass
+else
+  cat "$OUTPUT" >&2
+  rm "$OUTPUT"
+  hook_status fail
+fi
