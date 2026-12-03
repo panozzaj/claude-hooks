@@ -8,6 +8,10 @@
 # commit is the branch head or an earlier commit on the branch: fixes made after
 # the review don't need another one. To skip for a trivial PR, put
 # SKIP_SELF_REVIEW=1 in the command, which leaves the skip in the transcript.
+#
+# Each decision (allow, deny_missing, deny_stale, skip) is appended to
+# log.jsonl in the receipts directory, next to record_self_review's "review"
+# lines, so how often reviews are skipped or invalidated can be counted later.
 
 if [ -t 0 ]; then
   exit 0
@@ -21,7 +25,19 @@ CMD=$(jq -r '.tool_input.command // empty' <<<"$INPUT")
 # arguments and test fixtures that mention it don't count.
 COMMAND_START='(^|[;&|(])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*'
 grep -Eq "${COMMAND_START}gh[[:space:]]+pr[[:space:]]+create" <<<"$CMD" || exit 0
-[[ "$CMD" =~ SKIP_SELF_REVIEW=1 ]] && exit 0
+SKIP=""
+[[ "$CMD" =~ SKIP_SELF_REVIEW=1 ]] && SKIP=1
+
+REVIEWS_DIR="${SELF_REVIEW_DIR:-$HOME/.claude/self-reviews}"
+
+# Best effort: a log write failure must never change the hook's decision.
+log_event() {
+  {
+    mkdir -p "$REVIEWS_DIR" &&
+      jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg repo "$REPO" --arg branch "$BRANCH" "$@" \
+        '{at: $at} + ($ARGS.named | del(.at))' >>"$REVIEWS_DIR/log.jsonl"
+  } 2>/dev/null || true
+}
 
 deny() {
   jq -n --arg reason "$1" '{
@@ -57,10 +73,16 @@ fi
 
 COMMON_DIR=$(git -C "$DIR" rev-parse --path-format=absolute --git-common-dir)
 REPO=$(basename "$(dirname "$COMMON_DIR")")
-RECEIPT="${SELF_REVIEW_DIR:-$HOME/.claude/self-reviews}/$REPO/${BRANCH//\//__}.json"
+RECEIPT="$REVIEWS_DIR/$REPO/${BRANCH//\//__}.json"
 HOW="Run an independent review first: a subagent with model fable invoking the code-review skill at high on '$BRANCH' (findings reported back, not posted). Fix what's real, then record it from the repo: ~/Documents/dev/claude-hooks/scripts/common/record_self_review $BRANCH --level high --model fable --findings <n>. For a trivial PR, add SKIP_SELF_REVIEW=1 to the command."
 
+if [ -n "$SKIP" ]; then
+  log_event --arg event skip
+  exit 0
+fi
+
 if [ ! -f "$RECEIPT" ]; then
+  log_event --arg event deny_missing
   deny "No self-review recorded for $REPO branch $BRANCH. $HOW"
 fi
 
@@ -69,6 +91,9 @@ HEAD_SHA=$(git -C "$DIR" rev-parse --verify -q "refs/heads/$BRANCH^{commit}" ||
   git -C "$DIR" rev-parse --verify -q "refs/remotes/origin/$BRANCH^{commit}")
 if [ -z "$REVIEWED" ] || [ -z "$HEAD_SHA" ] ||
   ! git -C "$DIR" merge-base --is-ancestor "$REVIEWED" "$HEAD_SHA" 2>/dev/null; then
+  log_event --arg event deny_stale --arg reviewed_sha "$REVIEWED" --arg head_sha "$HEAD_SHA"
   deny "The self-review recorded for $REPO branch $BRANCH (commit ${REVIEWED:0:9}) isn't part of the branch's current history, probably after a rebase or reset. $HOW"
 fi
+log_event --arg event allow --arg reviewed_sha "$REVIEWED" --arg head_sha "$HEAD_SHA" \
+  --arg commits_after_review "$(git -C "$DIR" rev-list --count "$REVIEWED..$HEAD_SHA")"
 exit 0

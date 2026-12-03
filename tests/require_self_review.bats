@@ -120,3 +120,33 @@ denied() { [[ "$output" == *'"permissionDecision": "deny"'* ]]; }
   run run_hook "gh pr create" "$BATS_TEST_TMPDIR"
   [ -z "$output" ]
 }
+
+log_events() { jq -r .event "$SELF_REVIEW_DIR/log.jsonl" | paste -sd, -; }
+
+@test "log.jsonl keeps every review and each hook decision" {
+  run run_hook "gh pr create"
+  (cd "$REPO" && "$RECORD" --level high --model fable --findings 3) >/dev/null
+  commit "fix review finding"
+  run run_hook "gh pr create"
+  git -C "$REPO" reset -q --hard HEAD~2
+  commit "rewritten"
+  run run_hook "gh pr create"
+  (cd "$REPO" && "$RECORD") >/dev/null
+  run run_hook "SKIP_SELF_REVIEW=1 gh pr create"
+  [ "$(log_events)" = "deny_missing,review,allow,deny_stale,review,skip" ]
+  run jq -c 'select(.event == "review") | [.repo, .branch, .level, .model, .findings]' "$SELF_REVIEW_DIR/log.jsonl"
+  [ "${lines[0]}" = '["myrepo","QUAL-1-feature","high","fable","3"]' ]
+  [ "$(jq -r 'select(.event == "allow") | .commits_after_review' "$SELF_REVIEW_DIR/log.jsonl")" = 1 ]
+}
+
+@test "a log write failure doesn't change the hook's decision" {
+  (cd "$REPO" && "$RECORD") >/dev/null
+  rm "$SELF_REVIEW_DIR/log.jsonl"
+  mkdir "$SELF_REVIEW_DIR/log.jsonl"
+  run run_hook "gh pr create"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  rm -r "$SELF_REVIEW_DIR/myrepo"
+  run run_hook "gh pr create"
+  denied
+}
