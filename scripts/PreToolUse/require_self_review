@@ -6,12 +6,14 @@
 #
 # A receipt from scripts/common/record_self_review counts when its reviewed
 # commit is the branch head or an earlier commit on the branch: fixes made after
-# the review don't need another one. To skip for a trivial PR, put
-# SKIP_SELF_REVIEW=1 in the command, which leaves the skip in the transcript.
+# the review don't need another one. To skip for a trivial PR, prefix the
+# command with SKIP_SELF_REVIEW=1 (`SKIP_SELF_REVIEW=1 gh pr create ...`), which
+# leaves the skip in the transcript.
 #
-# Each decision (allow, deny_missing, deny_stale, skip) is appended to
-# log.jsonl in the receipts directory, next to record_self_review's "review"
-# lines, so how often reviews are skipped or invalidated can be counted later.
+# Each decision is appended to log.jsonl in the receipts directory, next to
+# record_self_review's "review" lines: allow, deny_missing, deny_stale (with a
+# reason), skip, and allow_unresolved when the repo or branch can't be worked
+# out. Needs jq 1.6+ ($ARGS).
 
 if [ -t 0 ]; then
   exit 0
@@ -25,8 +27,10 @@ CMD=$(jq -r '.tool_input.command // empty' <<<"$INPUT")
 # arguments and test fixtures that mention it don't count.
 COMMAND_START='(^|[;&|(])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*'
 grep -Eq "${COMMAND_START}gh[[:space:]]+pr[[:space:]]+create" <<<"$CMD" || exit 0
+# The skip counts only as an env prefix on the gh command itself, so a title or
+# body that mentions it doesn't bypass the check.
 SKIP=""
-[[ "$CMD" =~ SKIP_SELF_REVIEW=1 ]] && SKIP=1
+grep -Eq "${COMMAND_START}SKIP_SELF_REVIEW=1[[:space:]]+([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*gh[[:space:]]+pr[[:space:]]+create" <<<"$CMD" && SKIP=1
 
 REVIEWS_DIR="${SELF_REVIEW_DIR:-$HOME/.claude/self-reviews}"
 
@@ -39,14 +43,24 @@ log_event() {
   } 2>/dev/null || true
 }
 
+# deny <message> <log_event args...>: print the decision first, then log.
 deny() {
-  jq -n --arg reason "$1" '{
+  local message="$1"
+  shift
+  jq -n --arg reason "$message" '{
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
       permissionDecision: "deny",
       permissionDecisionReason: $reason
     }
   }'
+  log_event "$@"
+  exit 0
+}
+
+# Repo or branch unknown: let the command through, but still count it.
+unresolved() {
+  if [ -n "$SKIP" ]; then log_event --arg event skip; else log_event --arg event allow_unresolved; fi
   exit 0
 }
 
@@ -60,8 +74,8 @@ if [[ "$CMD" =~ ^[[:space:]]*cd[[:space:]]+([^&;|]+)[[:space:]]*\&\& ]]; then
   [[ "$CD_TARGET" = /* ]] || CD_TARGET="$DIR/$CD_TARGET"
   DIR="$CD_TARGET"
 fi
-[ -n "$DIR" ] && [ -d "$DIR" ] || exit 0
-git -C "$DIR" rev-parse --git-dir >/dev/null 2>&1 || exit 0
+[ -n "$DIR" ] && [ -d "$DIR" ] || unresolved
+git -C "$DIR" rev-parse --git-dir >/dev/null 2>&1 || unresolved
 
 BRANCH=""
 if [[ "$CMD" =~ --head[=[:space:]]+[\"\']?([^\"\'[:space:]]+) ]]; then
@@ -69,10 +83,9 @@ if [[ "$CMD" =~ --head[=[:space:]]+[\"\']?([^\"\'[:space:]]+) ]]; then
   BRANCH="${BRANCH##*:}" # owner:branch form
 fi
 [ -n "$BRANCH" ] || BRANCH=$(git -C "$DIR" branch --show-current)
-[ -n "$BRANCH" ] || exit 0
-
 COMMON_DIR=$(git -C "$DIR" rev-parse --path-format=absolute --git-common-dir)
 REPO=$(basename "$(dirname "$COMMON_DIR")")
+[ -n "$BRANCH" ] || unresolved
 RECEIPT="$REVIEWS_DIR/$REPO/${BRANCH//\//__}.json"
 HOW="Run an independent review first: a subagent with model fable invoking the code-review skill at high on '$BRANCH' (findings reported back, not posted). Fix what's real, then record it from the repo: ~/Documents/dev/claude-hooks/scripts/common/record_self_review $BRANCH --level high --model fable --findings <n>. For a trivial PR, add SKIP_SELF_REVIEW=1 to the command."
 
@@ -82,18 +95,24 @@ if [ -n "$SKIP" ]; then
 fi
 
 if [ ! -f "$RECEIPT" ]; then
-  log_event --arg event deny_missing
-  deny "No self-review recorded for $REPO branch $BRANCH. $HOW"
+  deny "No self-review recorded for $REPO branch $BRANCH. $HOW" --arg event deny_missing
 fi
 
-REVIEWED=$(jq -r '.reviewed_sha // empty' "$RECEIPT")
+REVIEWED=$(jq -r '.reviewed_sha // empty' "$RECEIPT" 2>/dev/null)
 HEAD_SHA=$(git -C "$DIR" rev-parse --verify -q "refs/heads/$BRANCH^{commit}" ||
   git -C "$DIR" rev-parse --verify -q "refs/remotes/origin/$BRANCH^{commit}")
-if [ -z "$REVIEWED" ] || [ -z "$HEAD_SHA" ] ||
-  ! git -C "$DIR" merge-base --is-ancestor "$REVIEWED" "$HEAD_SHA" 2>/dev/null; then
-  log_event --arg event deny_stale --arg reviewed_sha "$REVIEWED" --arg head_sha "$HEAD_SHA"
-  deny "The self-review recorded for $REPO branch $BRANCH (commit ${REVIEWED:0:9}) isn't part of the branch's current history, probably after a rebase or reset. $HOW"
+STALE=""
+if [ -z "$REVIEWED" ]; then
+  STALE=unreadable_receipt
+elif [ -z "$HEAD_SHA" ]; then
+  STALE=branch_not_found
+elif ! git -C "$DIR" merge-base --is-ancestor "$REVIEWED" "$HEAD_SHA" 2>/dev/null; then
+  STALE=not_ancestor
+fi
+if [ -n "$STALE" ]; then
+  deny "The self-review recorded for $REPO branch $BRANCH (commit ${REVIEWED:0:9}) isn't part of the branch's current history, probably after a rebase or reset. $HOW" \
+    --arg event deny_stale --arg reason "$STALE" --arg reviewed_sha "$REVIEWED" --arg head_sha "$HEAD_SHA"
 fi
 log_event --arg event allow --arg reviewed_sha "$REVIEWED" --arg head_sha "$HEAD_SHA" \
-  --arg commits_after_review "$(git -C "$DIR" rev-list --count "$REVIEWED..$HEAD_SHA")"
+  --argjson commits_after_review "$(git -C "$DIR" rev-list --count "$REVIEWED..$HEAD_SHA")"
 exit 0

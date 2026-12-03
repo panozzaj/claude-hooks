@@ -53,6 +53,6 @@ jq -n --arg sha "$SHA" --arg branch "$BRANCH" --arg level "$LEVEL" --arg model "
 jq -cn --arg at "$AT" --arg repo "$REPO" --arg branch "$BRANCH" --arg reviewed_sha "$SHA" \
   --arg head_sha "$HEAD_SHA" --arg level "$LEVEL" --arg model "$MODEL" --arg findings "$FINDINGS" \
   '{at: $at, event: "review", repo: $repo, branch: $branch, reviewed_sha: $reviewed_sha,
-    head_sha: $head_sha, level: $level, model: $model, findings: $findings}' \
+    head_sha: $head_sha, level: $level, model: $model, findings: ($findings | tonumber? // null)}' \
   2>/dev/null >>"$REVIEWS_DIR/log.jsonl" || echo "record_self_review: couldn't append to $REVIEWS_DIR/log.jsonl" >&2
 echo "record_self_review: $REPO $BRANCH reviewed at ${SHA:0:9} -> $FILE"

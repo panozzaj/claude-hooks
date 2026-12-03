@@ -2,6 +2,8 @@
 #
 # Tests for the require_self_review PreToolUse hook and record_self_review.
 
+bats_require_minimum_version 1.5.0
+
 setup() {
   SCRIPT="$BATS_TEST_DIRNAME/../scripts/PreToolUse/require_self_review"
   RECORD="$BATS_TEST_DIRNAME/../scripts/common/record_self_review"
@@ -135,8 +137,40 @@ log_events() { jq -r .event "$SELF_REVIEW_DIR/log.jsonl" | paste -sd, -; }
   run run_hook "SKIP_SELF_REVIEW=1 gh pr create"
   [ "$(log_events)" = "deny_missing,review,allow,deny_stale,review,skip" ]
   run jq -c 'select(.event == "review") | [.repo, .branch, .level, .model, .findings]' "$SELF_REVIEW_DIR/log.jsonl"
-  [ "${lines[0]}" = '["myrepo","QUAL-1-feature","high","fable","3"]' ]
-  [ "$(jq -r 'select(.event == "allow") | .commits_after_review' "$SELF_REVIEW_DIR/log.jsonl")" = 1 ]
+  [ "${lines[0]}" = '["myrepo","QUAL-1-feature","high","fable",3]' ]
+  [ "$(jq -c 'select(.event == "allow") | .commits_after_review' "$SELF_REVIEW_DIR/log.jsonl")" = 1 ]
+  [ "$(jq -r 'select(.event == "deny_stale") | .reason' "$SELF_REVIEW_DIR/log.jsonl")" = not_ancestor ]
+  [ "$(jq -s 'map(select(.event == "review") | .findings) | add' "$SELF_REVIEW_DIR/log.jsonl")" = 3 ]
+}
+
+@test "the skip token only counts as a prefix on gh pr create" {
+  run run_hook "gh pr create --body 'note: SKIP_SELF_REVIEW=1 was not used'"
+  denied
+  run run_hook "SKIP_SELF_REVIEW=10 gh pr create"
+  denied
+  run run_hook "git push && GH_DEBUG=1 SKIP_SELF_REVIEW=1 gh pr create --title x"
+  [ -z "$output" ]
+}
+
+@test "deny_stale gives a reason for an unreadable receipt or a missing branch" {
+  mkdir -p "$SELF_REVIEW_DIR/myrepo"
+  : >"$SELF_REVIEW_DIR/myrepo/QUAL-1-feature.json"
+  run run_hook "gh pr create"
+  denied
+  (cd "$REPO" && "$RECORD") >/dev/null
+  cp "$SELF_REVIEW_DIR/myrepo/QUAL-1-feature.json" "$SELF_REVIEW_DIR/myrepo/nope.json"
+  run run_hook "gh pr create --head nope"
+  denied
+  [ "$(jq -r 'select(.event == "deny_stale") | .reason' "$SELF_REVIEW_DIR/log.jsonl" | paste -sd, -)" = "unreadable_receipt,branch_not_found" ]
+}
+
+@test "logs a skip or an allow even when the repo or branch can't be resolved" {
+  git -C "$REPO" checkout -q --detach
+  run run_hook "SKIP_SELF_REVIEW=1 gh pr create"
+  [ -z "$output" ]
+  run run_hook "gh pr create" "$BATS_TEST_TMPDIR"
+  [ -z "$output" ]
+  [ "$(log_events)" = "skip,allow_unresolved" ]
 }
 
 @test "a log write failure doesn't change the hook's decision" {
@@ -146,7 +180,16 @@ log_events() { jq -r .event "$SELF_REVIEW_DIR/log.jsonl" | paste -sd, -; }
   run run_hook "gh pr create"
   [ "$status" -eq 0 ]
   [ -z "$output" ]
+  run run_hook "SKIP_SELF_REVIEW=1 gh pr create"
+  [ -z "$output" ]
+  commit "rewritten"
+  git -C "$REPO" reset -q --hard HEAD~2
+  commit "rewritten again"
+  run --separate-stderr run_hook "gh pr create"
+  [ -z "$stderr" ]
+  jq -e '.hookSpecificOutput.permissionDecision == "deny"' <<<"$output"
   rm -r "$SELF_REVIEW_DIR/myrepo"
-  run run_hook "gh pr create"
-  denied
+  run --separate-stderr run_hook "gh pr create"
+  [ -z "$stderr" ]
+  jq -e '.hookSpecificOutput.permissionDecision == "deny"' <<<"$output"
 }
