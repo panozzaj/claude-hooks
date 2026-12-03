@@ -23,7 +23,7 @@ PreToolUse hook scripts run before tool execution. Located in `scripts/PreToolUs
 
 - **block_fly** - Blocks destructive/side-effectful `fly`/`flyctl` commands (deploy, launch, scale, secrets, etc.), allowing only read-only subcommands (status, logs, releases, etc.)
 - **jj_snapshot** - Snapshots jj working copy before Bash/Edit/Write operations for recovery
-- **require_self_review** - Denies `gh pr create` until `scripts/common/record_self_review` has recorded an independent review of the branch; review-fix commits after it stay covered, and `SKIP_SELF_REVIEW=1` in the command skips it
+- **require_self_review** - Denies `gh pr create` until `scripts/common/record_self_review` has recorded an independent review of the branch; review-fix commits after it stay covered, and prefixing the command with `SKIP_SELF_REVIEW=1` skips it. Every review and every hook decision is appended to `~/.claude/self-reviews/log.jsonl`, e.g. `jq -r .event ~/.claude/self-reviews/log.jsonl | sort | uniq -c`
 
 ### PostToolUse
 
